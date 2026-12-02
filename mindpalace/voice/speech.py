@@ -8,7 +8,7 @@ import numpy as np
 
 STT_MODEL = os.getenv("MP_VOICE_STT_MODEL", "small.en")
 TTS_VOICE = os.getenv("MP_VOICE_TTS_VOICE", "Samantha")
-TTS_RATE = os.getenv("MP_VOICE_TTS_RATE", "190")
+TTS_RATE = os.getenv("MP_VOICE_TTS_RATE", "205")
 
 _model = None
 _lock = threading.Lock()
