@@ -17,7 +17,7 @@ discord = ["discord.py>=2.3"]
 # v3 web GUI gateway:  pip install "mindpalace[web]"  ·  run with  mindpalace serve
 # Voice companion (join a Discord voice channel and talk):  pip install "mindpalace[voice]"
 # also needs ffmpeg + libopus (brew install ffmpeg opus) and macOS `say`.  run:  python -m mindpalace.voice
-voice = ["discord.py[voice]>=2.7", "discord-ext-voice-recv>=0.5.3a180", "faster-whisper>=1.0", "numpy"]
+voice = ["discord.py[voice]>=2.7", "discord-ext-voice-recv>=0.5.2a179", "faster-whisper>=1.0", "numpy"]
 web = ["fastapi>=0.110", "uvicorn>=0.27", "websockets>=12", "python-multipart>=0.0.9"]
 
 [project.scripts]
