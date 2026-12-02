@@ -14,7 +14,7 @@ Needs: pip install "mindpalace[voice]"  (discord.py[voice], discord-ext-voice-re
 import re as _re
 
 # pip requirements for this feature (mirrors pyproject's [voice] extra; the updater installs them)
-VOICE_DEPS = ["discord.py[voice]>=2.7", "discord-ext-voice-recv>=0.5.3a180", "faster-whisper>=1.0", "numpy"]
+VOICE_DEPS = ["discord.py[voice]>=2.7", "discord-ext-voice-recv>=0.5.2a179", "faster-whisper>=1.0", "numpy"]
 
 _JOIN_WORDS = _re.compile(r"^\s*(!|/)?(join|come( here)?|hop in|join (me|vc|voice))\s*[!.]*\s*$", _re.I)
 

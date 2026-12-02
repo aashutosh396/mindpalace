@@ -55,6 +55,31 @@ private "Mindpalace" server). Everything you write is turned into speech, so:
 You're chatting live, so keep the back-and-forth going; it's fine to ask a short question back."""
 
 
+VOICE_TURN = """[VOICE CALL — {who} is talking to you live in the Discord voice channel. This line is a
+speech-to-text transcript, so expect small transcription errors. Treat it exactly like a message in
+your home channel: same memory, same tools, actually do what they ask. Your reply is read ALOUD:
+start with 1 to 3 short, natural spoken sentences (no markdown, lists or links in those). If there
+are details worth keeping (lists, links, code, file paths), put them after a blank line; that part is
+posted in the chat, not spoken.]
+"""
+
+
+def spoken(reply: str, limit: int = 420) -> str:
+    """The part of a reply worth saying out loud: the first paragraph, de-markdowned, ~3 sentences."""
+    txt = re.sub(r"```.*?```", " ", reply or "", flags=re.S)
+    first = next((p for p in re.split(r"\n\s*\n", txt) if p.strip()), txt)
+    first = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", first)          # [text](url) -> text
+    first = re.sub(r"https?://\S+", "the link in chat", first)
+    first = re.sub(r"[*_`#>|]+", "", first)
+    first = re.sub(r"^\s*[-•]\s*", "", first, flags=re.M).replace("\n", " ")
+    first = re.sub(r"\s+", " ", first).strip().replace("\u2014", ", ")
+    if len(first) <= limit:
+        return first
+    cut = first[:limit]
+    end = max(cut.rfind(". "), cut.rfind("? "), cut.rfind("! "))
+    return (cut[:end + 1] if end > 80 else cut.rsplit(" ", 1)[0] + "…") + " The rest is in the chat."
+
+
 class Listener(voice_recv.AudioSink):
     """Collects PCM per speaker; a monitor task cuts utterances on silence."""
 
@@ -209,13 +234,48 @@ class VoiceManager:
             if not typed:
                 await self._echo(s, f"🎙️ **{who}:** {text}")
             s.history.append(("them", f"{who}: {text}"))
-            reply = await asyncio.get_running_loop().run_in_executor(None, self.think, s.history, who)
+            work = asyncio.create_task(self.think_palace(s, who, text))
+            done, _ = await asyncio.wait({work}, timeout=4.0)
+            if not done:                                   # real work is happening: don't go silent
+                await self.speak(s, "On it.")
+            reply = await work
             if not reply:
                 reply = "Sorry, my brain glitched for a second. Say that again?"
             s.history.append(("me", reply))
             s.history[:] = s.history[-24:]
-            await self._echo(s, f"🔊 **claude:** {reply}")
-            await self.speak(s, reply)
+            said = spoken(reply)
+            await self._echo(s, f"🔊 **{self.client.user.display_name if self.client.user else 'claude'}:** {reply}")
+            await self.speak(s, said)
+
+    async def think_palace(self, s: Session, who: str, text: str):
+        """The SAME pipeline as the home channel: mindpalace's main brain (daily session, vault
+        memory, tools, skills, actions). Falls back to a bare `claude -p` if the brain can't load."""
+        try:
+            from ..core import brain
+        except Exception as e:                             # noqa: BLE001
+            log.warning("mindpalace brain unavailable (%s); bare claude fallback", e)
+            return await asyncio.get_running_loop().run_in_executor(None, self.think, s.history, who)
+        chips, status = [], {"msg": None}
+
+        async def on_progress(line):
+            if line[:1] not in ("⚡", "📚"):
+                return
+            chips.append(line)
+            body = "\n".join(f"> {c}" for c in chips[-8:])
+            try:
+                if status["msg"] is None:
+                    status["msg"] = await s.text.send(body[:1900])
+                else:
+                    await status["msg"].edit(content=body[:1900])
+            except Exception:
+                pass
+
+        prompt = VOICE_TURN.format(who=who) + text
+        try:
+            return await brain.ask_async_streaming(prompt, [], on_progress, system=None, permissions="full")
+        except Exception as e:                             # noqa: BLE001
+            log.warning("brain turn failed: %s", e)
+            return None
 
     def think(self, history, owner):
         convo = "\n".join(("YOU" if r == "me" else "THEM") + f": {t}" for r, t in history)
