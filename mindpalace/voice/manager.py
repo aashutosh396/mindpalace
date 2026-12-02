@@ -138,6 +138,16 @@ def spoken(reply: str, limit: int = 420) -> str:
     return (cut[:end + 1] if end > 80 else cut.rsplit(" ", 1)[0] + "…") + " The rest is in the chat."
 
 
+BARGE_RMS = float(os.getenv("MP_VOICE_BARGE_RMS", "900"))      # loudness (of 32768) that counts as talking
+BARGE_FRAMES = int(os.getenv("MP_VOICE_BARGE_FRAMES", "15"))   # 20 ms frames of it (15 = 0.3 s) to cut in
+
+
+def _rms(pcm: bytes) -> float:
+    import numpy as np
+    a = np.frombuffer(pcm, dtype=np.int16).astype(np.float32)
+    return float(np.sqrt(np.mean(a * a))) if a.size else 0.0
+
+
 class Listener(voice_recv.AudioSink):
     """Collects PCM per speaker; a monitor task cuts utterances on silence."""
 
@@ -147,19 +157,37 @@ class Listener(voice_recv.AudioSink):
         self.buf = {}       # user_id -> bytearray
         self.last = {}      # user_id -> last packet time
         self.lock = threading.Lock()
-        self.muted = False  # True while we're talking (no barge-in for now)
+        self.muted = False  # True while we're talking
+        self.on_barge = None   # callback (thread-safe via loop) when the owner talks over us
+        self.loop = None
+        self.barge_frames = 0
+        self.barged = False
 
     def wants_opus(self):
         return False
 
     def write(self, user, data):
-        if user is None or self.muted or user.id not in self.owners or not data.pcm:
+        if user is None or user.id not in self.owners or not data.pcm:
+            return
+        if self.muted:
+            if self.on_barge is None:
+                return
+            loud = _rms(data.pcm) >= BARGE_RMS
+            self.barge_frames = self.barge_frames + 1 if loud else max(0, self.barge_frames - 1)
+            with self.lock:                     # keep their first words; dropped if it wasn't a barge-in
+                self.buf.setdefault(user.id, bytearray()).extend(data.pcm)
+                self.last[user.id] = time.time()
+            if not self.barged and self.barge_frames >= BARGE_FRAMES and self.loop:
+                self.barged = True
+                self.loop.call_soon_threadsafe(self.on_barge)
             return
         with self.lock:
             self.buf.setdefault(user.id, bytearray()).extend(data.pcm)
             self.last[user.id] = time.time()
 
     def take_finished(self):
+        if self.muted and not self.barged:      # we're talking and nobody cut in: hold off
+            return []
         now, out = time.time(), []
         with self.lock:
             for uid, t in list(self.last.items()):
@@ -189,6 +217,7 @@ class Session:
         self.busy = asyncio.Lock()
         self.talk_lock = asyncio.Lock()     # one conversational reply at a time (fast)
         self.speak_lock = asyncio.Lock()    # never two clips at once
+        self.speech_gen = 0                 # bumped on barge-in: queued lines from before it are dropped
         self.tasks = {}                     # tid -> {"label", "t0", "job"}
         self.finished = []                  # (label, short result) — newest last
         self.seq = 0
@@ -483,7 +512,10 @@ class VoiceManager:
     async def speak(self, s: Session, text: str):
         if not text or not s.vc.is_connected():
             return
+        gen = s.speech_gen
         async with s.speak_lock:
+            if gen != s.speech_gen:             # they cut in after this was queued: drop it
+                return
             await self._speak_now(s, text)
 
     async def _speak_now(self, s: Session, text: str):
@@ -503,18 +535,35 @@ class VoiceManager:
                     pass
             return
         done = asyncio.Event()
+        barge = asyncio.Event()
         loop = asyncio.get_running_loop()
-        s.sink.muted = True
         s.sink.clear()
+        s.sink.barged, s.sink.barge_frames = False, 0
+        s.sink.loop, s.sink.on_barge = loop, barge.set
+        s.sink.muted = True
         try:
             s.vc.play(discord.FFmpegPCMAudio(path), after=lambda e: loop.call_soon_threadsafe(done.set))
-            await asyncio.wait_for(done.wait(), timeout=120)
+            waiters = {asyncio.ensure_future(done.wait()), asyncio.ensure_future(barge.wait())}
+            _, pending = await asyncio.wait(waiters, timeout=120, return_when=asyncio.FIRST_COMPLETED)
+            for w in pending:
+                w.cancel()
+            if barge.is_set():                  # owner started talking: stop and listen
+                if s.vc.is_playing():
+                    s.vc.stop()
+                s.speech_gen += 1
+                s.history.append(("event", "you got cut off mid-sentence because they started talking; "
+                                           "respond to what they say next, don't repeat what you were saying"))
+                print("[voice] barge-in: stopped talking, listening", flush=True)
         except Exception as e:
             log.warning("playback failed: %s", e)
         finally:
-            await asyncio.sleep(0.3)
-            s.sink.clear()
+            barged = s.sink.barged
+            s.sink.on_barge = None
+            if not barged:
+                await asyncio.sleep(0.3)
+                s.sink.clear()                  # whatever came in was noise / echo, not a cut-in
             s.sink.muted = False
+            s.sink.barged = False
             try:
                 os.remove(path)
             except OSError:
