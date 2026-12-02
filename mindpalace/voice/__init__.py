@@ -14,7 +14,8 @@ Needs: pip install "mindpalace[voice]"  (discord.py[voice], discord-ext-voice-re
 import re as _re
 
 # pip requirements for this feature (mirrors pyproject's [voice] extra; the updater installs them)
-VOICE_DEPS = ["discord.py[voice]>=2.7", "discord-ext-voice-recv>=0.5.2a179", "faster-whisper>=1.0", "numpy"]
+VOICE_DEPS = ["discord.py[voice]>=2.7", "discord-ext-voice-recv>=0.5.2a179", "faster-whisper>=1.0", "numpy",
+              "piper-tts>=1.2"]
 
 _JOIN_WORDS = _re.compile(r"^\s*(!|/)?(join|come( here)?|hop in|join (me|vc|voice))\s*[!.]*\s*$", _re.I)
 
@@ -43,6 +44,11 @@ def missing() -> str:
                 return f"voice libraries aren't installed (missing {mod})"
         except Exception:
             return f"voice libraries aren't installed (missing {mod})"
+    import ctypes.util
+    import os as _os
+    if not (ctypes.util.find_library("opus") or any(_os.path.exists(p) for p in
+            ("/opt/homebrew/lib/libopus.dylib", "/usr/local/lib/libopus.dylib"))):
+        return "libopus isn't installed (brew install opus / apt install libopus0)"
     if not shutil.which("ffmpeg"):
         return "ffmpeg isn't installed (brew install ffmpeg / apt install ffmpeg)"
     if not (shutil.which("say") or shutil.which("espeak-ng") or shutil.which("espeak")):

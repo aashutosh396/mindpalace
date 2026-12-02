@@ -1579,6 +1579,8 @@ def run():
                     vstate["mgr"] = vstate["mod"].attach(client)
                     if vstate["mgr"]:
                         print(f"[{name}] voice ready (type `join` in a voice channel's chat)")
+                    elif vstate["mod"].missing() and not vstate.get("installing"):
+                        vstate["installing"] = asyncio.create_task(_voice_setup())
                 except Exception as e:           # noqa: BLE001
                     print(f"[{name}] voice unavailable: {e}")
             print(f"[{name}] {'connected' if first else 'reconnected'} as {client.user}")
@@ -1594,6 +1596,24 @@ def run():
                     if ch:
                         await ch.send(f"🟢 mindpalace online — main bot @ home channel "
                                       f"({len(registry)} bot(s)).")
+
+        async def _voice_setup():
+            """First run after an update that brought voice: install its deps in the background
+            (the OLD updater that pulled this code didn't know about them), then switch voice on."""
+            try:
+                from ..core import updater as _upd
+                print(f"[{name}] voice: installing dependencies in the background…")
+                note = await asyncio.get_running_loop().run_in_executor(None, _upd.ensure_voice)
+                vstate["mgr"] = vstate["mod"].attach(client)
+                print(f"[{name}] voice: {'ready' if vstate['mgr'] else 'still unavailable'} {note}")
+                if home_channel and note:
+                    ch = client.get_channel(home_channel)
+                    if ch:
+                        await ch.send(note)
+            except Exception as e:               # noqa: BLE001
+                print(f"[{name}] voice setup failed: {e}")
+            finally:
+                vstate["installing"] = None
 
         @client.event
         async def on_voice_state_update(member, before, after):
@@ -1611,11 +1631,15 @@ def run():
                 if (vstate["mgr"] is None and isinstance(msg.channel, discord.VoiceChannel)
                         and vm.is_join(msg.content,
                                        [client.user.name, client.user.display_name] if client.user else [],
-                                       bool((config.load_config().get("voice") or {}).get("default")))
+                                       bool((config.load_config().get("voice") or {}).get("default", True)))
                         and not vm.standalone_running()):
-                    why = vm.missing() or "voice failed to start (see the daemon log)"
-                    await msg.reply(f"🎙️ I can't join voice on this machine yet: {why}. "
-                                    f"Run `!update` and I'll install what's needed.")
+                    if vm.missing() and not vstate.get("installing"):
+                        vstate["installing"] = asyncio.create_task(_voice_setup())
+                    if vstate.get("installing"):
+                        await msg.reply("🎙️ setting up voice on this machine (one-time, takes a few minutes). "
+                                        "I'll say so in the home channel when it's ready, then type `join` again.")
+                    else:
+                        await msg.reply(f"🎙️ voice didn't start here: {vm.missing() or 'see the daemon log'}")
                     return
             _LAST_MSG[0] = time.time()           # any human message re-arms the idle auto-wrap
             # first human message of a NEW day (daemon running since yesterday) → morning brief,

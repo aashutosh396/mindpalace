@@ -201,7 +201,7 @@ def ensure_voice() -> str:
             notes.append("pip: " + (p.stderr or p.stdout).strip()[-200:])
     except Exception as e:                       # noqa: BLE001
         notes.append(f"pip: {e}")
-    if sys.platform == "darwin" and shutil.which("brew") and not shutil.which("ffmpeg"):
+    if sys.platform == "darwin" and shutil.which("brew") and voice.missing():
         subprocess.run(["brew", "install", "ffmpeg", "opus"], capture_output=True, timeout=900)
     why = voice.missing()
     if not why:
