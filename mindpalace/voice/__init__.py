@@ -19,8 +19,18 @@ VOICE_DEPS = ["discord.py[voice]>=2.7", "discord-ext-voice-recv>=0.5.2a179", "fa
 _JOIN_WORDS = _re.compile(r"^\s*(!|/)?(join|come( here)?|hop in|join (me|vc|voice))\s*[!.]*\s*$", _re.I)
 
 
-def is_join(text: str) -> bool:
-    return bool(_JOIN_WORDS.match(text or ""))
+def is_join(text: str, my_names=(), default=False) -> bool:
+    """A join meant for THIS bot: `join <my name>` / `<my name> join`, or plain `join` if default."""
+    t = (text or "").strip().lower()
+    if _JOIN_WORDS.match(t):
+        return default
+    t = _re.sub(r"[!.?]+$", "", _re.sub(r"^\s*[!/]", "", t)).strip()
+    for n in my_names:
+        n = n.lower()
+        if _re.fullmatch(rf"(join|come|hop in)( (me|vc|voice))?\s+@?{_re.escape(n)}", t) or \
+           _re.fullmatch(rf"@?{_re.escape(n)},?\s+(join|come|hop in)( (me|vc|voice))?", t):
+            return True
+    return False
 
 
 def missing() -> str:
