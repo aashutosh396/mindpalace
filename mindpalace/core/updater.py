@@ -180,6 +180,35 @@ def sync_venv() -> tuple[bool, str]:
         return False, str(e)
 
 
+def ensure_voice() -> str:
+    """Install what the Discord voice companion needs (mindpalace/voice), best effort.
+    Never blocks an update: returns a one-line note ('' when nothing to report).
+    Opt out with config  "voice": {"enabled": false}."""
+    try:
+        if (config.load_config().get("voice") or {}).get("enabled") is False:
+            return ""
+        from .. import voice
+    except Exception:                            # noqa: BLE001
+        return ""
+    if not voice.missing():
+        return ""
+    import shutil
+    notes = []
+    try:
+        p = subprocess.run([sys.executable, "-m", "pip", "install", "-q", *voice.VOICE_DEPS],
+                           capture_output=True, text=True, timeout=900)
+        if p.returncode != 0:
+            notes.append("pip: " + (p.stderr or p.stdout).strip()[-200:])
+    except Exception as e:                       # noqa: BLE001
+        notes.append(f"pip: {e}")
+    if sys.platform == "darwin" and shutil.which("brew") and not shutil.which("ffmpeg"):
+        subprocess.run(["brew", "install", "ffmpeg", "opus"], capture_output=True, timeout=900)
+    why = voice.missing()
+    if not why:
+        return "🎙️ Voice is installed: type `join` in a voice channel's chat and I'll hop in."
+    return "🎙️ Voice isn't ready on this machine yet: " + why + ("" if not notes else f" ({notes[0]})")
+
+
 def restart_detached(delay: int = 3) -> None:
     """Spawn a detached helper that restarts the daemon after a short delay, so the
     confirmation message lands before we drop the connection."""
@@ -244,9 +273,11 @@ def accept() -> str:
         clear_pending()
         return ("⚠️ Pulled the update but couldn't load it into my runtime — needs a hand."
                 "\n```\n" + sout + "\n```")
+    voice_note = ensure_voice()
     clear_pending()
     restart_detached()
-    return "✅ Update pulled. Restarting myself now — back in a few seconds. 🔄"
+    return ("✅ Update pulled. Restarting myself now — back in a few seconds. 🔄"
+            + (f"\n{voice_note}" if voice_note else ""))
 
 
 async def loop(report, interval_min: int):

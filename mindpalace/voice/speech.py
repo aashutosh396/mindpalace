@@ -49,8 +49,18 @@ def transcribe(pcm: bytes) -> str:
 
 
 def synth(text: str) -> str:
-    """Render text to an audio file with macOS `say`; returns the path."""
-    fd, path = tempfile.mkstemp(suffix=".aiff", prefix="mpvoice-")
+    """Render text to an audio file; returns the path. macOS `say`, else espeak-ng on Linux."""
+    import shutil
+    if shutil.which("say"):
+        fd, path = tempfile.mkstemp(suffix=".aiff", prefix="mpvoice-")
+        os.close(fd)
+        subprocess.run(["say", "-v", TTS_VOICE, "-r", TTS_RATE, "-o", path, text], check=True, timeout=60)
+        return path
+    eng = shutil.which("espeak-ng") or shutil.which("espeak")
+    if not eng:
+        raise RuntimeError("no TTS engine: install espeak-ng (Linux) or run on macOS")
+    fd, path = tempfile.mkstemp(suffix=".wav", prefix="mpvoice-")
     os.close(fd)
-    subprocess.run(["say", "-v", TTS_VOICE, "-r", TTS_RATE, "-o", path, text], check=True, timeout=60)
+    subprocess.run([eng, "-v", os.getenv("MP_VOICE_ESPEAK_VOICE", "en-us"), "-s", "170", "-w", path, text],
+                   check=True, timeout=60)
     return path

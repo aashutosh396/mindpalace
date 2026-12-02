@@ -1558,6 +1558,15 @@ def run():
         client = discord.Client(intents=intents)
         clients[name] = client
 
+        # voice: `join` in a voice channel's chat → the main bot joins and talks (mindpalace/voice)
+        vstate = {"mgr": None, "mod": None}
+        if is_main:
+            try:
+                from .. import voice as _voice_mod
+                vstate["mod"] = _voice_mod
+            except Exception:                    # noqa: BLE001
+                pass
+
         @client.event
         async def on_ready():
             # on_ready fires on EVERY gateway reconnect (wifi blip, Discord drop, Mac nap),
@@ -1565,6 +1574,13 @@ def run():
             # false '🟢 online' lines while the daemon never actually restarted.
             first = not getattr(client, "_mp_announced", False)
             client._mp_announced = True
+            if vstate["mod"] and vstate["mgr"] is None:
+                try:
+                    vstate["mgr"] = vstate["mod"].attach(client)
+                    if vstate["mgr"]:
+                        print(f"[{name}] voice ready (type `join` in a voice channel's chat)")
+                except Exception as e:           # noqa: BLE001
+                    print(f"[{name}] voice unavailable: {e}")
             print(f"[{name}] {'connected' if first else 'reconnected'} as {client.user}")
             if not is_main:
                 scoped_ids.add(client.user.id)
@@ -1580,9 +1596,24 @@ def run():
                                       f"({len(registry)} bot(s)).")
 
         @client.event
+        async def on_voice_state_update(member, before, after):
+            if vstate["mgr"]:
+                await vstate["mgr"].on_voice_state_update(member, before, after)
+
+        @client.event
         async def on_message(msg):
             if msg.author.bot:
                 return
+            vm = vstate["mod"]
+            if vm:
+                if vstate["mgr"] and await vstate["mgr"].handle_message(msg):
+                    return
+                if (vstate["mgr"] is None and isinstance(msg.channel, discord.VoiceChannel)
+                        and vm.is_join(msg.content) and not vm.standalone_running()):
+                    why = vm.missing() or "voice failed to start (see the daemon log)"
+                    await msg.reply(f"🎙️ I can't join voice on this machine yet: {why}. "
+                                    f"Run `!update` and I'll install what's needed.")
+                    return
             _LAST_MSG[0] = time.time()           # any human message re-arms the idle auto-wrap
             # first human message of a NEW day (daemon running since yesterday) → morning brief,
             # once, to the home channel. Digests are already fresh thanks to the idle auto-wrap.

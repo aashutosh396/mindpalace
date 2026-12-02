@@ -10,3 +10,52 @@ Run:   ~/.mindpalace/voice-venv/bin/python -m mindpalace.voice
 Needs: pip install "mindpalace[voice]"  (discord.py[voice], discord-ext-voice-recv, faster-whisper)
        ffmpeg + libopus (brew install ffmpeg opus), macOS `say`.
 """
+
+import re as _re
+
+# pip requirements for this feature (mirrors pyproject's [voice] extra; the updater installs them)
+VOICE_DEPS = ["discord.py[voice]>=2.7", "discord-ext-voice-recv>=0.5.3a180", "faster-whisper>=1.0", "numpy"]
+
+_JOIN_WORDS = _re.compile(r"^\s*(!|/)?(join|come( here)?|hop in|join (me|vc|voice))\s*[!.]*\s*$", _re.I)
+
+
+def is_join(text: str) -> bool:
+    return bool(_JOIN_WORDS.match(text or ""))
+
+
+def missing() -> str:
+    """'' if voice can run here, else a short human reason."""
+    import shutil
+    import importlib.util as iu
+    for mod in ("discord", "discord.ext.voice_recv", "faster_whisper", "nacl", "davey"):
+        try:
+            if iu.find_spec(mod) is None:
+                return f"voice libraries aren't installed (missing {mod})"
+        except Exception:
+            return f"voice libraries aren't installed (missing {mod})"
+    if not shutil.which("ffmpeg"):
+        return "ffmpeg isn't installed (brew install ffmpeg / apt install ffmpeg)"
+    if not (shutil.which("say") or shutil.which("espeak-ng") or shutil.which("espeak")):
+        return "no text-to-speech engine (macOS `say`, or apt install espeak-ng)"
+    return ""
+
+
+def standalone_running() -> bool:
+    """The standalone voice bot (python -m mindpalace.voice) owns voice on this machine."""
+    import os
+    from pathlib import Path
+    pid = Path(os.environ.get("MINDPALACE_HOME", Path.home() / ".mindpalace")).expanduser() / "state" / "voice_standalone.pid"
+    try:
+        os.kill(int(pid.read_text().strip()), 0)
+        return True
+    except Exception:
+        return False
+
+
+def attach(client):
+    """Give a running discord.Client voice powers. Returns the VoiceManager, or None (with
+    the reason in .missing()) when this machine can't do voice or the standalone bot owns it."""
+    if missing() or standalone_running():
+        return None
+    from .manager import VoiceManager
+    return VoiceManager(client)
