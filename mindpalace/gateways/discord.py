@@ -1609,7 +1609,10 @@ def run():
                 if vstate["mgr"] and await vstate["mgr"].handle_message(msg):
                     return
                 if (vstate["mgr"] is None and isinstance(msg.channel, discord.VoiceChannel)
-                        and vm.is_join(msg.content) and not vm.standalone_running()):
+                        and vm.is_join(msg.content,
+                                       [client.user.name, client.user.display_name] if client.user else [],
+                                       bool((config.load_config().get("voice") or {}).get("default")))
+                        and not vm.standalone_running()):
                     why = vm.missing() or "voice failed to start (see the daemon log)"
                     await msg.reply(f"🎙️ I can't join voice on this machine yet: {why}. "
                                     f"Run `!update` and I'll install what's needed.")

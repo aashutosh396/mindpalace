@@ -42,8 +42,29 @@ SILENCE_END = float(os.getenv("MP_VOICE_SILENCE", "0.75"))   # secs of quiet tha
 MIN_SPEECH = 0.5                                            # ignore blips shorter than this
 IDLE_LEAVE = 90                                             # leave after this long alone
 
-JOIN = re.compile(r"^\s*(!|/)?(join|come( here)?|hop in|join (me|vc|voice)|(claude|ginji|gimi),? join)\s*[!.]*\s*$", re.I)
-LEAVE = re.compile(r"^\s*(!|/)?(leave|bye|go away|disconnect|(claude|ginji|gimi),? leave)\s*[!.]*\s*$", re.I)
+_JOIN_VERB = r"(join|come( here)?|hop in)"
+_LEAVE_VERB = r"(leave|bye|go away|disconnect)"
+
+
+def parse_command(text: str, mention_ids=()):
+    """('join'|'leave'|None, target_name|None). Accepts: `join`, `join ginji`, `ginji join`,
+    `ginji, join vc`, `@Ginji join`, `!join gimi`, `leave ginji` …"""
+    t = re.sub(r"<@!?\d+>", " @bot ", (text or "").strip().lower())
+    t = re.sub(r"[!.?]+$", "", re.sub(r"^\s*[!/]", "", t)).strip()
+    for verb, kind in ((_JOIN_VERB, "join"), (_LEAVE_VERB, "leave")):
+        extra = r"(\s+(me|vc|voice|us))?" if kind == "join" else ""
+        m = re.fullmatch(verb + extra, t)
+        if m:
+            return kind, None
+        m = (re.fullmatch(verb + extra + r"\s+(?P<n>@?[\w.-]+)", t)
+             or re.fullmatch(r"(?P<n>@?[\w.-]+),?\s+" + verb + extra, t))
+        if m:
+            return kind, m.group("n").lstrip("@")
+    return None, None
+
+
+def voice_cfg():
+    return _cfg().get("voice") or {}
 
 SYSTEM = """You are Claude, talking OUT LOUD with {owner} in their Discord voice channel (their
 private "Mindpalace" server). Everything you write is turned into speech, so:
@@ -154,14 +175,17 @@ class VoiceManager:
             return False
         text = (msg.content or "").strip()
         in_voice_chat = isinstance(msg.channel, discord.VoiceChannel)
-        if JOIN.match(text):
+        kind, who = parse_command(text)
+        if kind and not self.addressed(who, msg):
+            return kind is not None and who is not None     # named another bot: not ours, stay quiet
+        if kind == "join":
             target = msg.channel if in_voice_chat else getattr(msg.author.voice, "channel", None)
             if not target:
                 await msg.reply("hop into a voice channel first, or type `join` in its chat")
                 return True
             await self.join(target, msg.channel)
             return True
-        if LEAVE.match(text) and msg.guild.id in self.sessions:
+        if kind == "leave" and msg.guild.id in self.sessions:
             await self.leave(msg.guild.id, say_bye=True)
             return True
         s = self.sessions.get(msg.guild.id)
@@ -200,10 +224,39 @@ class VoiceManager:
         await s.vc.disconnect(force=True)
         print("[voice] left", flush=True)
 
+    def names(self):
+        u = self.user
+        out = {"bot"} if u else set()
+        if u:
+            out |= {u.name.lower(), (u.display_name or u.name).lower()}
+        out |= {n.lower() for n in voice_cfg().get("names", [])}
+        return out
+
+    def is_default(self):
+        """Plain `join` (no name) is answered only by the server's default voice bot."""
+        return bool(voice_cfg().get("default", False))
+
+    def addressed(self, who, msg):
+        if who is None:
+            mentioned = self.user in getattr(msg, "mentions", [])
+            return mentioned or self.is_default()
+        if who == "bot":
+            return self.user in getattr(msg, "mentions", [])
+        return who in self.names()
+
     async def on_voice_state_update(self, member, before, after):
         s = self.sessions.get(member.guild.id)
         if s and self.user and member.id == self.user.id and after.channel is None:
             self.sessions.pop(member.guild.id, None)     # kicked / disconnected
+            return
+        # optional auto-join: the default voice bot follows the owner into a voice channel
+        if (voice_cfg().get("autojoin") and self.is_default() and member.id in owners()
+                and after.channel and (before.channel is None or before.channel.id != after.channel.id)
+                and member.guild.id not in self.sessions):
+            try:
+                await self.join(after.channel, after.channel)
+            except Exception as e:                       # noqa: BLE001
+                log.warning("auto-join failed: %s", e)
 
     # ---------------------------------------------------------------- loop
     async def monitor(self, s: Session):
