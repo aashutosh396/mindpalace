@@ -85,6 +85,39 @@ posted in the chat, not spoken.]
 """
 
 
+TALK_MODEL = os.getenv("MP_VOICE_TALK_MODEL", "haiku")
+MAX_WORKERS = int(os.getenv("MP_VOICE_MAX_WORKERS", "4"))
+
+TALK_SYSTEM = """You are {me}, {owner}'s personal agent (mindpalace), on a LIVE voice call with them in
+Discord. You're the voice of a team: anything that needs real work (looking at files, servers, code,
+the vault/memory, Discord changes, research, building or creating agents, running commands, checking
+status of their projects) goes to a background WORKER with full access while you keep talking.
+Several workers can run at the same time, so never make them wait for one task to finish.
+
+Reply with ONLY a JSON object: {{"say": "...", "task": "...", "label": "..."}}
+
+say — what you say out loud right now:
+- Talk like a sharp, relaxed friend on a call. Contractions, plain words, usually ONE short sentence
+  (two max). React to what they actually said. Vary your wording; never repeat a stock phrase.
+- Banned: "On it", "You're welcome", "I'm here whenever you need me", "Great question", "Certainly",
+  "Absolutely", "Feel free to", "Let me know if", restating their question, signing off.
+- "thanks" / "okay" / "cool" / "got it" → something tiny ("sure", "yep", "anytime") or "" (stay quiet).
+- If you start a task, acknowledge it in a few natural words ("yeah, I'll dig into that", "sure, give
+  me a minute", "checking now") or answer the part you already know.
+- Progress questions ("how's it going?", "is that done?") → answer from RUNNING/FINISHED below.
+- Never make up facts about their systems; if you'd need to look, make it a task.
+
+task — if they asked for something to be done or checked: a complete, self-contained instruction for
+the worker (include the context it needs from this call; it can't hear the call). Otherwise "".
+If it changes or continues a running task, write the full new instruction and say which one it updates.
+label — 2 to 5 words naming the task for the progress list, else "".
+To change your voice they can type `voice ryan` (or lessac, amy, joe, kristin, alan, cori, jenny…) in this chat."""
+
+BG_TASK = ("You're running this as a BACKGROUND task, in PARALLEL with a live voice call with the owner. "
+           "Do it end to end autonomously (don't ask questions), then reply with a SHORT plain summary of what "
+           "you did or found — the first sentence is read aloud, so make it a natural spoken sentence.\n\n")
+
+
 def spoken(reply: str, limit: int = 420) -> str:
     """The part of a reply worth saying out loud: the first paragraph, de-markdowned, ~3 sentences."""
     txt = re.sub(r"```.*?```", " ", reply or "", flags=re.S)
@@ -147,9 +180,14 @@ class Session:
         self.vc = vc
         self.text = text_channel
         self.sink = Listener(owners())
-        self.history = []
+        self.history = []          # (role, text): "them" / "me" / "event"
         self.task = None
         self.busy = asyncio.Lock()
+        self.talk_lock = asyncio.Lock()     # one conversational reply at a time (fast)
+        self.speak_lock = asyncio.Lock()    # never two clips at once
+        self.tasks = {}                     # tid -> {"label", "t0", "job"}
+        self.finished = []                  # (label, short result) — newest last
+        self.seq = 0
         self.alone_since = None
 
 
@@ -175,6 +213,10 @@ class VoiceManager:
             return False
         text = (msg.content or "").strip()
         in_voice_chat = isinstance(msg.channel, discord.VoiceChannel)
+        mv = re.fullmatch(r"(?i)\s*[!/]?(?:voice|use voice|switch voice to)\s+([a-z_]+)\s*", text)
+        if mv and (msg.guild.id in self.sessions or in_voice_chat):
+            await self.set_voice(msg, mv.group(1).lower())
+            return True
         kind, who = parse_command(text)
         if kind and not self.addressed(who, msg):
             return kind is not None and who is not None     # named another bot: not ours, stay quiet
@@ -207,7 +249,7 @@ class VoiceManager:
         self.sessions[channel.guild.id] = s
         s.task = asyncio.create_task(self.monitor(s))
         print(f"[voice] joined #{channel.name}", flush=True)
-        await self.speak(s, "Hey! I'm here. Go ahead, I'm listening.")
+        await self.speak(s, "Hey, I'm here.")
 
     async def leave(self, guild_id, say_bye=False):
         s = self.sessions.pop(guild_id, None)
@@ -224,6 +266,25 @@ class VoiceManager:
         await s.vc.disconnect(force=True)
         print("[voice] left", flush=True)
 
+    async def set_voice(self, msg, name):
+        names = ", ".join(sorted(speech.PIPER_VOICES))
+        if name not in speech.PIPER_VOICES:
+            await msg.reply(f"don't have a voice called `{name}`. try: {names}")
+            return
+        try:
+            await asyncio.get_running_loop().run_in_executor(None, speech.ensure_voice, name)
+        except Exception as e:                                 # noqa: BLE001
+            await msg.reply(f"couldn't fetch that voice: {e}")
+            return
+        cfg = _cfg()
+        cfg.setdefault("voice", {})["tts"] = name
+        (HOME / "config.json").write_text(json.dumps(cfg, indent=2))
+        s = self.sessions.get(msg.guild.id)
+        if s:
+            await self.speak(s, "Okay, how's this one?")
+        else:
+            await msg.reply(f"voice set to `{name}`")
+
     def names(self):
         u = self.user
         out = {"bot"} if u else set()
@@ -234,7 +295,7 @@ class VoiceManager:
 
     def is_default(self):
         """Plain `join` (no name) is answered only by the server's default voice bot."""
-        return bool(voice_cfg().get("default", False))
+        return bool(voice_cfg().get("default", True))   # set false on extra bots sharing a server
 
     def addressed(self, who, msg):
         if who is None:
@@ -283,53 +344,100 @@ class VoiceManager:
                     asyncio.create_task(self.respond(s, name, text))
 
     async def respond(self, s: Session, who: str, text: str, typed=False):
-        async with s.busy:
+        """Fast conversational reply now; real work goes to parallel workers."""
+        async with s.talk_lock:
             if not typed:
                 await self._echo(s, f"🎙️ **{who}:** {text}")
             s.history.append(("them", f"{who}: {text}"))
-            work = asyncio.create_task(self.think_palace(s, who, text))
-            done, _ = await asyncio.wait({work}, timeout=4.0)
-            if not done:                                   # real work is happening: don't go silent
-                await self.speak(s, "On it.")
-            reply = await work
-            if not reply:
-                reply = "Sorry, my brain glitched for a second. Say that again?"
-            s.history.append(("me", reply))
-            s.history[:] = s.history[-24:]
-            said = spoken(reply)
-            await self._echo(s, f"🔊 **{self.client.user.display_name if self.client.user else 'claude'}:** {reply}")
-            await self.speak(s, said)
+            d = await asyncio.get_running_loop().run_in_executor(None, self.talk, s, who)
+            say, task, label = d.get("say", ""), d.get("task", ""), d.get("label", "")
+            if say:
+                s.history.append(("me", say))
+            s.history[:] = s.history[-40:]
+        if task:
+            self.start_task(s, task, label or task[:40])
+        if say:
+            await self._echo(s, f"🔊 **{self.client.user.display_name if self.client.user else 'claude'}:** {say}")
+            await self.speak(s, say)
 
-    async def think_palace(self, s: Session, who: str, text: str):
-        """The SAME pipeline as the home channel: mindpalace's main brain (daily session, vault
-        memory, tools, skills, actions). Falls back to a bare `claude -p` if the brain can't load."""
+    def talk(self, s: Session, who: str) -> dict:
+        """The conversational brain: quick model, call context + task board → {say, task, label}."""
+        me = self.client.user.display_name if self.client.user else "Ginji"
+        lines = []
+        for r, t in s.history[-24:]:
+            lines.append({"them": "", "me": f"{me}: ", "event": "[event] "}[r] + t)
+        now = time.time()
+        running = [f"- #{tid} {t['label']} (running {int(now - t['t0'])}s)" for tid, t in s.tasks.items()] or ["(none)"]
+        finished = [f"- {lab}: {res}" for lab, res in s.finished[-6:]] or ["(none)"]
+        prompt = ("CALL SO FAR (most recent last):\n" + "\n".join(lines)
+                  + "\n\nRUNNING TASKS:\n" + "\n".join(running)
+                  + "\n\nFINISHED TASKS:\n" + "\n".join(finished)
+                  + "\n\nYour JSON reply to the last thing they said:")
         try:
-            from ..core import brain
-        except Exception as e:                             # noqa: BLE001
-            log.warning("mindpalace brain unavailable (%s); bare claude fallback", e)
-            return await asyncio.get_running_loop().run_in_executor(None, self.think, s.history, who)
-        chips, status = [], {"msg": None}
+            r = subprocess.run([CLAUDE, "-p", prompt, "--append-system-prompt",
+                                TALK_SYSTEM.format(me=me, owner=who), "--model", TALK_MODEL,
+                                "--setting-sources", "local", "--strict-mcp-config"],     # fast start: no MCP/plugins
+                               capture_output=True, text=True, timeout=60)
+            out = (r.stdout or "").strip()
+        except subprocess.TimeoutExpired:
+            out = ""
+        m = re.search(r"\{.*\}", out, re.S)
+        try:
+            d = json.loads(m.group(0)) if m else {}
+        except Exception:
+            d = {}
+        if not d:
+            d = {"say": spoken(out) if out else "Sorry, I lost that for a second. Say it again?", "task": "", "label": ""}
+        d["say"] = re.sub(r"[*_`#>]+", "", str(d.get("say") or "")).replace("\u2014", ", ").strip()
+        return d
 
-        async def on_progress(line):
-            if line[:1] not in ("⚡", "📚"):
-                return
-            chips.append(line)
-            body = "\n".join(f"> {c}" for c in chips[-8:])
+    def start_task(self, s: Session, task: str, label: str):
+        if len(s.tasks) >= MAX_WORKERS:
+            asyncio.create_task(self.speak(s, "I've got a few things running already, I'll start that as soon as one finishes."))
+        s.seq += 1
+        tid = s.seq
+        s.tasks[tid] = {"label": label, "t0": time.time(), "job": None}
+        s.history.append(("event", f"started task #{tid}: {label}"))
+        s.tasks[tid]["job"] = asyncio.create_task(self.run_task(s, tid, task, label))
+
+    async def run_task(self, s: Session, tid: int, task: str, label: str):
+        """A parallel worker: forks the main mindpalace session (same memory/tools, lock-free)."""
+        slots = getattr(self, "_slots", None) or asyncio.Semaphore(MAX_WORKERS)
+        self._slots = slots
+        status = None
+        try:
+            status = await s.text.send(f"🛠️ **working** · {label}")
+        except Exception:
+            pass
+
+        reply = None
+        async with slots:
             try:
-                if status["msg"] is None:
-                    status["msg"] = await s.text.send(body[:1900])
+                from ..core import brain, config as mpcfg
+                sid = brain.current_session_id(None)
+                if sid:
+                    reply = await brain.ask_resumed(BG_TASK + task, sid, timeout=mpcfg.agent_job_timeout())
                 else:
-                    await status["msg"].edit(content=body[:1900])
-            except Exception:
-                pass
-
-        prompt = VOICE_TURN.format(who=who) + text
+                    reply = await brain.ask_async(BG_TASK + task, [], system=None)
+            except Exception as e:                             # noqa: BLE001
+                log.warning("voice task failed: %s", e)
+                reply = f"That one hit an error: {e}"
+        dur = int(time.time() - s.tasks.get(tid, {}).get("t0", time.time()))
+        s.tasks.pop(tid, None)
+        reply = (reply or "Done, but it came back empty.").strip()
+        short = spoken(reply, limit=260)
+        s.finished.append((label, short))
+        s.finished[:] = s.finished[-10:]
+        s.history.append(("event", f"task #{tid} finished ({label}): {short}"))
         try:
-            return await brain.ask_async_streaming(prompt, [], on_progress, system=None, permissions="full",
-                                                   model=MODEL or None)
-        except Exception as e:                             # noqa: BLE001
-            log.warning("brain turn failed: %s", e)
-            return None
+            if status:
+                await status.edit(content=f"✅ **done** · {label} · {dur}s")
+            for i in range(0, len(reply), 1900):
+                await s.text.send(reply[i:i + 1900])
+        except Exception:
+            pass
+        if s.vc.is_connected():
+            await self.speak(s, short)
 
     def think(self, history, owner):
         convo = "\n".join(("YOU" if r == "me" else "THEM") + f": {t}" for r, t in history)
@@ -346,8 +454,12 @@ class VoiceManager:
         return out.replace("—", ", ")
 
     async def speak(self, s: Session, text: str):
-        if not s.vc.is_connected():
+        if not text or not s.vc.is_connected():
             return
+        async with s.speak_lock:
+            await self._speak_now(s, text)
+
+    async def _speak_now(self, s: Session, text: str):
         path = await asyncio.get_running_loop().run_in_executor(None, speech.synth, text)
         done = asyncio.Event()
         loop = asyncio.get_running_loop()
@@ -383,4 +495,4 @@ def _load_opus():
             return
         except Exception:
             continue
-    raise SystemExit("libopus not found (brew install opus)")
+    raise RuntimeError("libopus not found (brew install opus / apt install libopus0)")
