@@ -17,7 +17,7 @@ from pathlib import Path
 import discord
 from discord.ext import voice_recv
 
-from . import dave, speech
+from . import dave, music, speech
 
 log = logging.getLogger("mindpalace.voice")
 HOME = Path(os.environ.get("MINDPALACE_HOME", Path.home() / ".mindpalace")).expanduser()
@@ -111,6 +111,10 @@ task — if they asked for something to be done or checked: a complete, self-con
 the worker (include the context it needs from this call; it can't hear the call). Otherwise "".
 If it changes or continues a running task, write the full new instruction and say which one it updates.
 label — 2 to 5 words naming the task for the progress list, else "".
+music — you CAN play music in this call yourself. If they want music played/paused/skipped/stopped or the
+volume changed, add "music": one of "play <song, artist or link>", "play" (something chill), "pause",
+"resume", "skip", "stop", "volume up", "volume down", "volume <0-100>"; keep "say" tiny or "" (the
+player announces the song) and leave "task" empty. Otherwise omit it.
 To change your voice they can type `voice ryan` (or lessac, amy, joe, kristin, alan, cori, jenny…) in this chat."""
 
 BG_TASK = ("You're running this as a BACKGROUND task, in PARALLEL with a live voice call with the owner. "
@@ -189,6 +193,7 @@ class Session:
         self.finished = []                  # (label, short result) — newest last
         self.seq = 0
         self.alone_since = None
+        self.music = music.MusicPlayer(vc)
 
 
 class VoiceManager:
@@ -231,6 +236,11 @@ class VoiceManager:
             await self.leave(msg.guild.id, say_bye=True)
             return True
         s = self.sessions.get(msg.guild.id)
+        if s and text:
+            cmd, arg = music.parse(text, self.names(), music_on=self.music_on(s))
+            if cmd and (in_voice_chat or re.match(r"\s*[!/]", text)):
+                asyncio.create_task(self.music_cmd(s, cmd, arg, typed=True))
+                return True
         if s and in_voice_chat and msg.channel.id == s.vc.channel.id and text:
             asyncio.create_task(self.respond(s, msg.author.display_name, text, typed=True))
             return True
@@ -257,6 +267,10 @@ class VoiceManager:
             return
         if s.task:
             s.task.cancel()
+        try:
+            s.music.stop()
+        except Exception:
+            pass
         try:
             if say_bye and s.vc.is_connected():
                 await self.speak(s, "Okay, talk soon.")
@@ -340,7 +354,14 @@ class VoiceManager:
                 name = member.display_name if member else "you"
                 text = await asyncio.get_running_loop().run_in_executor(None, speech.transcribe, pcm)
                 print(f"[voice] heard {name} ({len(pcm)/192000:.1f}s): {text!r}", flush=True)
-                if text:
+                if not text:
+                    continue
+                cmd, arg = music.parse(text, self.names(), music_on=self.music_on(s))
+                if cmd:
+                    asyncio.create_task(self.music_cmd(s, cmd, arg, who=name, heard=text))
+                elif self.music_on(s) and not self.called_by_name(text):
+                    print("[voice] (music on, not addressed: ignored)", flush=True)
+                else:
                     asyncio.create_task(self.respond(s, name, text))
 
     async def respond(self, s: Session, who: str, text: str, typed=False):
@@ -354,6 +375,11 @@ class VoiceManager:
             if say:
                 s.history.append(("me", say))
             s.history[:] = s.history[-40:]
+        mc = str(d.get("music") or "").strip()
+        if mc:
+            cmd, arg = music.parse(mc, music_on=True)
+            if cmd:
+                asyncio.create_task(self.music_cmd(s, cmd, arg, quiet_ack=bool(say)))
         if task:
             self.start_task(s, task, label or task[:40])
         if say:
@@ -413,7 +439,8 @@ class VoiceManager:
         reply = None
         async with slots:
             try:
-                from ..core import brain, config as mpcfg
+                from .. import config as mpcfg
+                from ..core import brain
                 sid = brain.current_session_id(None)
                 if sid:
                     reply = await brain.ask_resumed(BG_TASK + task, sid, timeout=mpcfg.agent_job_timeout())
@@ -461,6 +488,20 @@ class VoiceManager:
 
     async def _speak_now(self, s: Session, text: str):
         path = await asyncio.get_running_loop().run_in_executor(None, speech.synth, text)
+        if s.music.active:                     # music on: mix speech on top, music ducks then comes back
+            s.sink.muted = True
+            try:
+                await s.music.say_over(path)
+            except Exception as e:             # noqa: BLE001
+                log.warning("speak over music failed: %s", e)
+            finally:
+                s.sink.clear()
+                s.sink.muted = False
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            return
         done = asyncio.Event()
         loop = asyncio.get_running_loop()
         s.sink.muted = True
@@ -478,6 +519,58 @@ class VoiceManager:
                 os.remove(path)
             except OSError:
                 pass
+
+    # ---------------------------------------------------------------- music
+    @staticmethod
+    def music_on(s: Session) -> bool:
+        m = s.music
+        return bool(m.now or m.queue or m.loading or m.active)
+
+    def called_by_name(self, text: str) -> bool:
+        first = re.sub(r"^(hey|hi|ok|okay|yo)\s+", "", (text or "").lower().strip())
+        return any(first.startswith(n) for n in self.names() if n and n != "bot")
+
+    async def music_cmd(self, s: Session, cmd: str, arg, who="", heard="", typed=False, quiet_ack=False):
+        m = s.music
+        if heard:
+            await self._echo(s, f"🎙️ **{who}:** {heard}")
+        if cmd == "play":
+            if not quiet_ack:
+                await self.speak(s, "Finding it." if arg else "Putting something chill on.")
+            try:
+                t = await m.play(arg)
+            except Exception as e:                     # noqa: BLE001
+                log.warning("music play failed: %s", e)
+                await self._echo(s, f"❌ couldn't play `{arg or 'music'}`: {e}")
+                await self.speak(s, "Couldn't find that one, sorry.")
+                return
+            mins = f" ({int(t['duration'] // 60)}:{int(t['duration'] % 60):02d})" if t.get("duration") else ""
+            await self._echo(s, ("➕ **queued** · " if t["queued"] else "🎵 **playing** · ")
+                             + f"[{t['title']}](<{t['page']}>){mins}")
+            s.history.append(("event", ("queued " if t["queued"] else "now playing ") + t["title"]))
+            short = re.sub(r"\s*[\[(].*?[\])]", "", t["title"]).strip()[:80] or "it"
+            await self.speak(s, f"Added {short} to the queue." if t["queued"] else f"Here's {short}.")
+        elif cmd == "pause":
+            m.pause()
+            await self._echo(s, "⏸ paused")
+        elif cmd == "resume":
+            m.resume()
+            await self._echo(s, "▶️ resumed")
+        elif cmd == "skip":
+            nxt = m.queue[0]["title"] if m.queue else None
+            m.skip()
+            await self._echo(s, f"⏭ skipped" + (f" → {nxt}" if nxt else " (queue empty)"))
+        elif cmd == "stop":
+            m.stop()
+            await self._echo(s, "⏹ music stopped")
+            s.history.append(("event", "music stopped"))
+        elif cmd == "queue":
+            await self._echo(s, "🎶 " + m.listing())
+            await self.speak(s, f"This is {m.now['title']}." if m.now else "Nothing's playing.")
+        elif cmd == "volume":
+            v = m.volume + 0.15 if arg == "+" else m.volume - 0.15 if arg == "-" else int(arg) / 100
+            m.set_volume(v)
+            await self._echo(s, f"🔊 volume {int(m.volume * 100)}%")
 
     async def _echo(self, s: Session, line: str):
         try:
