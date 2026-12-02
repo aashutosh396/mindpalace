@@ -38,7 +38,7 @@ def owners():
 ADMINS = owners()
 CLAUDE = _cfg().get("claude", {}).get("bin") or "claude"
 MODEL = os.getenv("MP_VOICE_MODEL", "sonnet")
-SILENCE_END = float(os.getenv("MP_VOICE_SILENCE", "0.9"))   # secs of quiet that ends an utterance
+SILENCE_END = float(os.getenv("MP_VOICE_SILENCE", "0.75"))   # secs of quiet that ends an utterance
 MIN_SPEECH = 0.5                                            # ignore blips shorter than this
 IDLE_LEAVE = 90                                             # leave after this long alone
 
@@ -272,7 +272,8 @@ class VoiceManager:
 
         prompt = VOICE_TURN.format(who=who) + text
         try:
-            return await brain.ask_async_streaming(prompt, [], on_progress, system=None, permissions="full")
+            return await brain.ask_async_streaming(prompt, [], on_progress, system=None, permissions="full",
+                                                   model=MODEL or None)
         except Exception as e:                             # noqa: BLE001
             log.warning("brain turn failed: %s", e)
             return None
